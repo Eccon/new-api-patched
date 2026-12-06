@@ -302,7 +302,7 @@ index ffa3973..891b2df 100644
  // useTarget sends the next request to path or target, or to the route's
 diff --git a/relay/channel/providerplugin/upstream_user_agent_test.go b/relay/channel/providerplugin/upstream_user_agent_test.go
 new file mode 100644
-index 0000000..b5f4930
+index 0000000..28be9a56aee4c0ed78bc1058a11bc241d8970deb
 --- /dev/null
 +++ b/relay/channel/providerplugin/upstream_user_agent_test.go
 @@ -0,0 +1,89 @@
@@ -378,7 +378,7 @@ index 0000000..b5f4930
 +		RelayFormat: types.RelayFormatOpenAI, RequestURLPath: "/v1/chat/completions",
 +		ChannelMeta: &relaycommon.ChannelMeta{
 +			ChannelType: constant.ChannelTypeTaskPlugin, ChannelBaseUrl: upstream.URL, ApiKey: "test-key",
-+			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
++			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 +		},
 +	}
 +	a := &Adaptor{plugin: plugin}

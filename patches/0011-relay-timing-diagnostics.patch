@@ -1252,7 +1252,7 @@ index c750e7872b841c51204f14691f3ae1f7bf40b6fd..b1fa9c676fdd88cd6670cfb1135ce3aa
  	}
  }
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d5726253a14e41 100644
+index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e360255d5 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
 @@ -36,6 +36,46 @@ const (
@@ -1302,9 +1302,9 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
  func getScannerBufferSize() int {
  	if constant.StreamScannerMaxBufferMB > 0 {
  		return constant.StreamScannerMaxBufferMB << 20
-@@ -119,7 +159,10 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
+@@ -135,7 +175,10 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
  
- func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
  
 -	if resp == nil || dataHandler == nil {
 +	if resp == nil || dataHandler == nil || info == nil {
@@ -1314,7 +1314,7 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
  		return
  	}
  
-@@ -284,7 +327,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -307,7 +350,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			wg.Done()
  		}()
  
@@ -1324,7 +1324,7 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
  			// 检查是否需要停止
  			select {
  			case <-stopChan:
-@@ -296,6 +341,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -319,6 +364,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  
  			ticker.Reset(streamingTimeout)
  			data := scanner.Text()
@@ -1340,23 +1340,24 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
  			logger.LogDebug(c, "stream scanner data: %s", data)
  
  			data, hasDataPrefix := strings.CutPrefix(data, "data:")
-@@ -307,7 +361,14 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -330,8 +384,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  				continue
  			}
  			if data != "[DONE]" {
--				info.SetFirstResponseTime()
 +				if shouldCaptureFirstData {
 +					info.Timing.FirstData = receivedAt
 +				}
-+				if receivedAt.IsZero() {
-+					info.SetFirstResponseTime()
-+				} else {
-+					info.SetFirstResponseTimeAt(receivedAt)
-+				}
+ 				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+-					info.SetFirstResponseTime()
++					if receivedAt.IsZero() {
++						info.SetFirstResponseTime()
++					} else {
++						info.SetFirstResponseTimeAt(receivedAt)
++					}
+ 				}
  				info.ReceivedResponseCount++
  
- 				select {
-@@ -320,6 +381,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -345,6 +406,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			} else {
  				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
  				logger.LogDebug(c, "received [DONE], stopping scanner")
@@ -1366,7 +1367,7 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
  				return
  			}
  		}
-@@ -365,4 +429,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -390,4 +454,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	} else {
  		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
@@ -1374,6 +1375,84 @@ index 61ef672e0bbd1319afd0ee88973f85b968751a42..08ce6043a627a5958cfcbba298d57262
 +		info.Timing.StreamEnd = time.Now()
 +	}
  }
+diff --git a/relay/helper/stream_scanner_test.go b/relay/helper/stream_scanner_test.go
+index 1942cebb58098cba8fd93fea40285175cad98884..8567e576be0d34bffe7715a3b4e3d52db1489cd1 100644
+--- a/relay/helper/stream_scanner_test.go
++++ b/relay/helper/stream_scanner_test.go
+@@ -13,6 +13,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/constant"
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	"github.com/QuantumNous/new-api/relaykit/dto"
+@@ -727,6 +728,65 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
+ 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
+ }
+ 
++func TestStreamScannerHandler_TimingPreservesFirstResponsePredicate(t *testing.T) {
++	previousTiming, previousProbes := common.RelayTimingLogEnabled, common.RelayTimingLogStreamProbeCount
++	t.Cleanup(func() {
++		common.RelayTimingLogEnabled, common.RelayTimingLogStreamProbeCount = previousTiming, previousProbes
++	})
++
++	for _, mode := range []struct {
++		name   string
++		timing bool
++		probes int
++	}{
++		{name: "diagnostics disabled"},
++		{name: "timing enabled", timing: true},
++		{name: "probes enabled", probes: 8},
++	} {
++		t.Run(mode.name, func(t *testing.T) {
++			common.RelayTimingLogEnabled, common.RelayTimingLogStreamProbeCount = mode.timing, mode.probes
++			for _, test := range []struct {
++				name     string
++				chunks   []string
++				checked  []string
++				response bool
++			}{
++				{name: "empty frames precede output", chunks: []string{"empty", "token-1", "token-2"}, checked: []string{"empty", "token-1"}, response: true},
++				{name: "empty frames only", chunks: []string{"empty", "empty"}, checked: []string{"empty", "empty"}},
++			} {
++				t.Run(test.name, func(t *testing.T) {
++					c, _ := gin.CreateTestContext(httptest.NewRecorder())
++					c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++					stream := true
++					info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "gpt-4o", Stream: &stream}, nil)
++					require.NoError(t, err)
++					info.DisablePing = true
++					body := "data: " + strings.Join(test.chunks, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"
++					resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
++					var checked, received []string
++					var firstData time.Time
++					StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
++						received = append(received, data)
++					}, WithFirstResponsePredicate(func(data string) bool {
++						if len(checked) == 0 {
++							firstData = info.Timing.FirstData
++						}
++						checked = append(checked, data)
++						return strings.HasPrefix(data, "token-")
++					}))
++
++					assert.Equal(t, test.chunks, received)
++					assert.Equal(t, test.checked, checked)
++					assert.Equal(t, !test.response, info.IsFirstResponsePending())
++					assert.Equal(t, test.response, info.HasSendResponse())
++					assert.Equal(t, !mode.timing, firstData.IsZero())
++					assert.Equal(t, firstData, info.Timing.FirstData, "diagnostic first-data time stays on the first frame")
++				})
++			}
++		})
++	}
++}
++
+ func TestStreamScannerHandler_WithFirstResponsePredicate(t *testing.T) {
+ 	t.Parallel()
+ 
 diff --git a/relay/request_billing.go b/relay/request_billing.go
 index ba7335bf3e56197b8ae970cd2221de998f54cbeb..28107c165c8f698bf807efc04854b5b2a1dd9eca 100644
 --- a/relay/request_billing.go
