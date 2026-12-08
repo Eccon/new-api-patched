@@ -194,6 +194,13 @@ No Docker image is built.
   - Reuses the detail view colors: orange for `max`/`xhigh`/`high`, yellow for `medium`, green for `low`/`minimal`, and grey for `none` or unknown values.
   - Shows the same badge beside the model in the mobile usage-log card and leaves rows without a reasoning effort blank.
 
+- `0022-deepseek-standard-third-party-paths.patch`
+  - Uses `/v1/messages` and `/v1/responses` for native DeepSeek channels whose Base URL hostname is not `api.deepseek.com`.
+  - Preserves the official `/anthropic/v1/messages` and `/responses` paths for `api.deepseek.com`, matching the hostname case-insensitively even with an explicit port.
+  - Selects paths automatically without a new setting; Chat Completions, FIM Completions, Search, Fetch, and request/response conversion keep their existing behavior.
+  - Expects a Base URL without the endpoint's `/v1` suffix, such as `https://third.example` or `https://third.example/gateway`; the upstream must support the requested protocol.
+  - Treats custom-domain proxies as third parties, including proxies that retain DeepSeek's official paths.
+
 ## Version Handling
 
 The workflow sets `common.Version` through the full upstream module path:

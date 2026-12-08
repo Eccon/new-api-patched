@@ -1,0 +1,112 @@
+diff --git a/relay/channel/deepseek/adaptor.go b/relay/channel/deepseek/adaptor.go
+index ca3cc1a62b86d6027edaed245a90cec279ef7a5f..a3a3cd3910e92d256418f7777458fb55f455c766 100644
+--- a/relay/channel/deepseek/adaptor.go
++++ b/relay/channel/deepseek/adaptor.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"strings"
+ 
+ 	"github.com/QuantumNous/new-api/common"
+@@ -73,9 +74,18 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
+ }
+ 
+ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
++	upstreamURL, err := url.Parse(info.ChannelBaseUrl)
++	if err != nil {
++		return "", err
++	}
++	isOfficial := strings.EqualFold(upstreamURL.Hostname(), "api.deepseek.com")
++
+ 	fimBaseUrl := info.ChannelBaseUrl
+ 	switch info.RelayFormat {
+ 	case types.RelayFormatClaude:
++		if !isOfficial {
++			return fmt.Sprintf("%s/v1/messages", info.ChannelBaseUrl), nil
++		}
+ 		return fmt.Sprintf("%s/anthropic/v1/messages", info.ChannelBaseUrl), nil
+ 	default:
+ 		if !strings.HasSuffix(info.ChannelBaseUrl, "/beta") {
+@@ -85,6 +95,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+ 		case constant.RelayModeCompletions:
+ 			return fmt.Sprintf("%s/completions", fimBaseUrl), nil
+ 		case constant.RelayModeResponses:
++			if !isOfficial {
++				return fmt.Sprintf("%s/v1/responses", info.ChannelBaseUrl), nil
++			}
+ 			return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
+ 		case constant.RelayModeToolsSearch:
+ 			return fmt.Sprintf("%s/v1/tools/search", info.ChannelBaseUrl), nil
+diff --git a/relay/channel/deepseek/adaptor_test.go b/relay/channel/deepseek/adaptor_test.go
+index bf642e532f55dac83dbfd6ccaeb602b2fc9965d7..b68430c560432c90f4f966647f288d207a223769 100644
+--- a/relay/channel/deepseek/adaptor_test.go
++++ b/relay/channel/deepseek/adaptor_test.go
+@@ -17,6 +17,66 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
++func TestGetRequestURLRoutesByUpstreamHost(t *testing.T) {
++	tests := []struct {
++		name, baseURL, messagesPath, responsesPath string
++	}{
++		{"official", "https://api.deepseek.com", "/anthropic/v1/messages", "/responses"},
++		{"official_case_and_port", "https://API.DeepSeek.COM:443", "/anthropic/v1/messages", "/responses"},
++		{"third_party", "https://third.example", "/v1/messages", "/v1/responses"},
++		{"third_party_prefix", "https://third.example/gateway", "/v1/messages", "/v1/responses"},
++		{"official_lookalike", "https://api.deepseek.com.third.example", "/v1/messages", "/v1/responses"},
++		{"official_name_in_path", "https://third.example/api.deepseek.com", "/v1/messages", "/v1/responses"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			routes := []struct {
++				name   string
++				format types.RelayFormat
++				mode   int
++				path   string
++			}{
++				{"messages", types.RelayFormatClaude, constant.RelayModeUnknown, tt.messagesPath},
++				{"responses", types.RelayFormatOpenAIResponses, constant.RelayModeResponses, tt.responsesPath},
++				{"chat", types.RelayFormatOpenAI, constant.RelayModeChatCompletions, "/v1/chat/completions"},
++				{"completions", types.RelayFormatOpenAI, constant.RelayModeCompletions, "/beta/completions"},
++				{"search", types.RelayFormatOpenAI, constant.RelayModeToolsSearch, "/v1/tools/search"},
++				{"fetch", types.RelayFormatOpenAI, constant.RelayModeToolsFetch, "/v1/tools/fetch"},
++			}
++			for _, route := range routes {
++				t.Run(route.name, func(t *testing.T) {
++					info := &relaycommon.RelayInfo{
++						RelayFormat: route.format,
++						RelayMode:   route.mode,
++						ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: tt.baseURL},
++					}
++					requestURL, err := (&Adaptor{}).GetRequestURL(info)
++					require.NoError(t, err)
++					assert.Equal(t, tt.baseURL+route.path, requestURL)
++				})
++			}
++		})
++	}
++}
++
++func TestGetRequestURLRejectsMalformedBaseURL(t *testing.T) {
++	for _, baseURL := range []string{
++		"https://third.example:abc",
++		"https://third.example/%ZZ",
++		"https://third.example/\n",
++	} {
++		t.Run(baseURL, func(t *testing.T) {
++			info := &relaycommon.RelayInfo{
++				RelayFormat: types.RelayFormatClaude,
++				ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: baseURL},
++			}
++			requestURL, err := (&Adaptor{}).GetRequestURL(info)
++			require.Error(t, err)
++			assert.Empty(t, requestURL)
++		})
++	}
++}
++
+ // The -none/-low/-max tails of deepseek-flash and deepseek-v4-* reach DeepSeek
+ // as its own thinking switch and effort in each upstream format, with the base
+ // name; a bare name keeps DeepSeek's default, and a blacklisted name is sent
