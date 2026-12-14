@@ -132,6 +132,165 @@ index 0000000000000000000000000000000000000000..2d7488f8d97f9e24c5a76544fa53b4a5
 +	assert.False(t, relayhelper.IsStreamDeliveryDisconnected(c))
 +	assert.Zero(t, writer.writes.Load())
 +}
+diff --git a/relay/channel/claude/relay-claude.go b/relay/channel/claude/relay-claude.go
+index 3e7367b9fc0d2ebb59df4b0a30c71aa21c35af9b..aa5e5f21b9d988489c33ca226528e8b2fba62d52 100644
+--- a/relay/channel/claude/relay-claude.go
++++ b/relay/channel/claude/relay-claude.go
+@@ -144,6 +144,9 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
+ 		if err := helper.ClaudeChunkData(c, claudeResponse, data); err != nil {
+ 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+ 		}
++		if helper.IsStreamDeliveryDisconnected(c) {
++			return nil
++		}
+ 		s.started = true
+ 		// In the native format the entire block is forwarded, including
+ 		// server-side tool calls that are hidden in Chat Completions.
+@@ -178,6 +181,9 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
+ 		if err := helper.ObjectData(c, response); err != nil {
+ 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+ 		}
++		if helper.IsStreamDeliveryDisconnected(c) {
++			return nil
++		}
+ 		s.started = true
+ 		for _, choice := range response.Choices {
+ 			delta := choice.Delta
+@@ -254,6 +260,9 @@ func (s *Stream) sendGeminiStreamResults(c *gin.Context, results []relayconvert.
+ 		if err := helper.StringData(c, string(data)); err != nil {
+ 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+ 		}
++		if helper.IsStreamDeliveryDisconnected(c) {
++			return nil
++		}
+ 		s.started = true
+ 		for _, candidate := range geminiResponse.Candidates {
+ 			if len(candidate.Content.Parts) > 0 {
+diff --git a/relay/channel/claude/relay_claude_test.go b/relay/channel/claude/relay_claude_test.go
+index fddc2bc45e0cc256580a38a5979e6966cf6bfd45..3eb16ff54598712e57eb2ebe071e45d73dea52c6 100644
+--- a/relay/channel/claude/relay_claude_test.go
++++ b/relay/channel/claude/relay_claude_test.go
+@@ -1,6 +1,7 @@
+ package claude
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -204,6 +205,98 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
+ 	}
+ }
+ 
++type claudeDisconnectWriter struct {
++	*httptest.ResponseRecorder
++	disconnected bool
++	laterWrites  int
++}
++
++func (w *claudeDisconnectWriter) Write(data []byte) (int, error) {
++	if w.disconnected {
++		w.laterWrites++
++		return 0, io.ErrClosedPipe
++	}
++	if strings.Contains(string(data), "hidden-text") {
++		w.disconnected = true
++		return 0, io.ErrClosedPipe
++	}
++	return w.ResponseRecorder.Write(data)
++}
++
++func TestClaudeStreamDrainPreservesDeliveryAndFinalUsage(t *testing.T) {
++	previous := constant.StreamingTimeout
++	constant.StreamingTimeout = 30
++	t.Cleanup(func() { constant.StreamingTimeout = previous })
++
++	const start = `{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":12,"output_tokens":1}}}`
++	const empty = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
++	const visible = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"visible-text"}}`
++	const hidden = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hidden-text"}}`
++	const stop = `{"type":"content_block_stop","index":0}`
++	const finalUsage = `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":57}}`
++	const end = `{"type":"message_stop"}`
++	const overloaded = `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
++
++	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAI, types.RelayFormatGemini, types.RelayFormatOpenAIResponses} {
++		for _, tc := range []struct {
++			name           string
++			cancel         bool
++			frames         []string
++			refund         bool
++			wantFinalUsage bool
++		}{
++			{name: "cancel before first event", cancel: true, frames: []string{start, empty, hidden, stop, finalUsage, end}, wantFinalUsage: true},
++			{name: "complete after write failure", frames: []string{start, empty, hidden, stop, finalUsage, end}, wantFinalUsage: true},
++			{name: "error before delivery", frames: []string{start, empty, hidden, overloaded}, refund: true},
++			{name: "error after delivery", frames: []string{start, visible, hidden, overloaded}},
++		} {
++			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
++				writer := &claudeDisconnectWriter{ResponseRecorder: httptest.NewRecorder()}
++				c, _ := gin.CreateTestContext(writer)
++				ctx, cancel := context.WithCancel(t.Context())
++				defer cancel()
++				c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", nil)
++				if tc.cancel {
++					cancel()
++				}
++				info := &relaycommon.RelayInfo{
++					RelayFormat: format, IsStream: true, DisablePing: true,
++					ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"},
++				}
++				body := "data: " + strings.Join(tc.frames, "\n\ndata: ") + "\n\n"
++				handler := ClaudeStreamHandler
++				if format == types.RelayFormatOpenAIResponses {
++					handler = ClaudeResponsesStreamHandler
++				}
++				usage, apiErr := handler(c, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, info)
++
++				assert.True(t, helper.IsStreamDeliveryDisconnected(c))
++				assert.Zero(t, writer.laterWrites)
++				assert.NotContains(t, writer.Body.String(), "hidden-text")
++				if tc.cancel {
++					assert.Empty(t, writer.Body.String())
++				} else {
++					require.True(t, writer.disconnected)
++				}
++				if tc.refund {
++					require.NotNil(t, apiErr)
++					assert.Nil(t, usage)
++					return
++				}
++				require.Nil(t, apiErr)
++				require.NotNil(t, usage)
++				assert.Equal(t, 12, usage.PromptTokens)
++				if tc.wantFinalUsage {
++					assert.Equal(t, 57, usage.CompletionTokens)
++				} else {
++					assert.Contains(t, writer.Body.String(), "visible-text")
++					assert.Positive(t, usage.CompletionTokens)
++				}
++			})
++		}
++	}
++}
++
+ func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {
+ 	tests := []struct {
+ 		name string
+diff --git a/relay/channel/claude/relay_responses.go b/relay/channel/claude/relay_responses.go
+index 43f791c39deb067b2bcf0e8189256761aa39f14d..508fcf28ff3196061ec0d85c9d583fad0e453788 100644
+--- a/relay/channel/claude/relay_responses.go
++++ b/relay/channel/claude/relay_responses.go
+@@ -152,6 +152,9 @@ func (s *Stream) sendResponsesEvent(c *gin.Context, event relayconvert.ChatToRes
+ 	if err := helper.ResponseChunkData(c, event.Payload, string(data)); err != nil {
+ 		return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+ 	}
++	if helper.IsStreamDeliveryDisconnected(c) {
++		return nil
++	}
+ 	s.started = true
+ 	// Text and reasoning items start as empty placeholders. Tool calls
+ 	// carry their identity on the item itself, before the first argument.
 diff --git a/relay/channel/openai/chat_via_responses.go b/relay/channel/openai/chat_via_responses.go
 index 34d6dd65851f9fdf4acb4f2c8e66534478938472..edd2b26561fac658d1cd29f6accf18782b1c50ea 100644
 --- a/relay/channel/openai/chat_via_responses.go
@@ -214,10 +373,10 @@ index ab1bfeea5aac58a81ed1b6b31eb8b2a039901ba1..c77fa6799be6d7ddd47038c33677adfa
  	oldMode := gin.Mode()
  	gin.SetMode(gin.TestMode)
 diff --git a/relay/channel/openai/helper.go b/relay/channel/openai/helper.go
-index 8141e62c86da687fbd7b23570909ea34c11a5ecf..0bdb1e29e672a534a05e1ec8eb7f868877d21c91 100644
+index 6acbf197b8b2f633acf61619e830f29852b1982c..bbdc290b066d438ef02de0c8d86c7c78e474efae 100644
 --- a/relay/channel/openai/helper.go
 +++ b/relay/channel/openai/helper.go
-@@ -114,8 +114,9 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
+@@ -171,8 +171,9 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
  			logger.LogError(c, common.LogText("failed to marshal gemini response: %s", err.Error()))
  			return err
  		}
@@ -229,14 +388,14 @@ index 8141e62c86da687fbd7b23570909ea34c11a5ecf..0bdb1e29e672a534a05e1ec8eb7f8688
  	}
  	return nil
  }
-@@ -290,9 +291,7 @@ func sendResponsesErrorEvent(c *gin.Context, reason string, sequenceNumber int)
+@@ -347,9 +348,7 @@ func sendResponsesErrorEvent(c *gin.Context, reason string, sequenceNumber int)
  		return
  	}
  
 -	c.Render(-1, common.CustomEvent{Data: "event: error\n"})
 -	c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
 -	if err := helper.FlushWriter(c); err != nil {
-+	if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"}, string(jsonData)); err != nil {
++	if err := helper.WriteSyntheticResponsesError(c, string(jsonData)); err != nil {
  		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
  			return
  		}
@@ -553,7 +712,7 @@ index 5857cb7afccae97b53e97a2b76acbcac7ccd1b31..7235b540a160283739d15c03e6fa0f21
  				select {
  				case <-body.closed:
 diff --git a/relay/helper/common.go b/relay/helper/common.go
-index 3c2ef36c54f0637c913665602633bfe9727b7d9f..9846e46bff0e42ce893162dae0de6defef453d1f 100644
+index 49c651c02b2b05edd8834395b361f80fda32cf4d..766230e7e0d0197d91dcdc87b1ba5352bbc7fb2a 100644
 --- a/relay/helper/common.go
 +++ b/relay/helper/common.go
 @@ -107,6 +107,9 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
@@ -606,74 +765,38 @@ index 3c2ef36c54f0637c913665602633bfe9727b7d9f..9846e46bff0e42ce893162dae0de6def
  		return nil
  	}
  
-@@ -222,35 +247,56 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
+@@ -222,8 +247,12 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
  	if err != nil {
  		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
  	} else {
 -		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
 -		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
-+		if err := writeStreamEvent(c, fmt.Sprintf("event: %s\n", resp.Type)); err != nil {
++		if err := writeStreamFrame(c, fmt.Sprintf("event: %s\n", resp.Type)); err != nil {
 +			return handleStreamWriteError(c, err)
 +		}
-+		if err := writeStreamEvent(c, "data: "+string(jsonData)); err != nil {
++		if err := writeStreamFrame(c, "data: "+string(jsonData)); err != nil {
 +			return handleStreamWriteError(c, err)
 +		}
  	}
  	_ = FlushWriter(c)
  	return nil
+@@ -238,6 +267,15 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
  }
  
- func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
-+	if shouldSuppressStreamWrite(c) {
-+		return
+ func writeStreamEvent(c *gin.Context, eventType, data string) error {
++	if isStreamDrainActive(c) {
++		if err := writeStreamFrame(c, fmt.Sprintf("event: %s\n", eventType)); err != nil {
++			return handleStreamWriteError(c, err)
++		}
++		if err := writeStreamFrame(c, "data: "+data); err != nil {
++			return handleStreamWriteError(c, err)
++		}
++		return FlushWriter(c)
 +	}
  	if requestContextDone(c) {
-+		if isStreamDrainActive(c) {
-+			markStreamDeliveryDisconnected(c)
-+		}
- 		return
- 	}
- 
--	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
--	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", data)})
-+	if err := writeStreamEvent(c, fmt.Sprintf("event: %s\n", resp.Type)); err != nil {
-+		_ = handleStreamWriteError(c, err)
-+		return
-+	}
-+	if err := writeStreamEvent(c, fmt.Sprintf("data: %s", data)); err != nil {
-+		_ = handleStreamWriteError(c, err)
-+		return
-+	}
- 	_ = FlushWriter(c)
- }
- 
- func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
-+	if shouldSuppressStreamWrite(c) {
-+		return nil
-+	}
- 	if requestContextDone(c) {
-+		if isStreamDrainActive(c) {
-+			markStreamDeliveryDisconnected(c)
-+			return nil
-+		}
  		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
  	}
- 
--	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)}
--	if err := event.Render(c.Writer); err != nil {
--		return err
-+	if err := writeStreamEvent(c, fmt.Sprintf("event: %s\n", resp.Type)); err != nil {
-+		return handleStreamWriteError(c, err)
- 	}
--	event.Data = fmt.Sprintf("data: %s", data)
--	if err := event.Render(c.Writer); err != nil {
--		return err
-+	if err := writeStreamEvent(c, fmt.Sprintf("data: %s", data)); err != nil {
-+		return handleStreamWriteError(c, err)
- 	}
- 	return FlushWriter(c)
- }
-@@ -260,27 +306,56 @@ func StringData(c *gin.Context, str string) error {
+@@ -258,27 +296,56 @@ func StringData(c *gin.Context, str string) error {
  		return errors.New("context or writer is nil")
  	}
  
@@ -689,7 +812,7 @@ index 3c2ef36c54f0637c913665602633bfe9727b7d9f..9846e46bff0e42ce893162dae0de6def
  	}
  
 -	c.Render(-1, common.CustomEvent{Data: "data: " + str})
-+	if err := writeStreamEvent(c, "data: "+str); err != nil {
++	if err := writeStreamFrame(c, "data: "+str); err != nil {
 +		return handleStreamWriteError(c, err)
 +	}
  	return FlushWriter(c)
@@ -735,10 +858,10 @@ index 3c2ef36c54f0637c913665602633bfe9727b7d9f..9846e46bff0e42ce893162dae0de6def
  func ObjectData(c *gin.Context, object any) error {
 diff --git a/relay/helper/stream_delivery.go b/relay/helper/stream_delivery.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3494ed7a1fc42d4f39b57de7818e67c60306787
+index 0000000000000000000000000000000000000000..9bc5d532ca575b37d430ac190f6686bdb767a9d3
 --- /dev/null
 +++ b/relay/helper/stream_delivery.go
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,192 @@
 +package helper
 +
 +import (
@@ -832,9 +955,9 @@ index 0000000000000000000000000000000000000000..a3494ed7a1fc42d4f39b57de7818e67c
 +	return nil
 +}
 +
-+// writeStreamEvent preserves common.CustomEvent's SSE framing while returning
++// writeStreamFrame preserves common.CustomEvent's SSE framing while returning
 +// writer errors for streams that opted into drain-on-disconnect handling.
-+func writeStreamEvent(c *gin.Context, data string) error {
++func writeStreamFrame(c *gin.Context, data string) error {
 +	if c == nil || c.Writer == nil {
 +		return errors.New("context or writer is nil")
 +	}
@@ -865,6 +988,17 @@ index 0000000000000000000000000000000000000000..a3494ed7a1fc42d4f39b57de7818e67c
 +		return io.ErrShortWrite
 +	}
 +	return nil
++}
++
++// WriteSyntheticResponsesError preserves Gin's render error handling for
++// synthetic Responses events outside the shared stream scanner.
++func WriteSyntheticResponsesError(c *gin.Context, data string) error {
++	if isStreamDrainActive(c) {
++		return writeStreamEvent(c, "error", data)
++	}
++	c.Render(-1, common.CustomEvent{Data: "event: error\n"})
++	c.Render(-1, common.CustomEvent{Data: "data: " + data})
++	return FlushWriter(c)
 +}
 +
 +func flushStreamWriter(w http.ResponseWriter) error {
@@ -921,18 +1055,18 @@ index 0000000000000000000000000000000000000000..a3494ed7a1fc42d4f39b57de7818e67c
 +	return true
 +}
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index df651a35b86bc1bb73ee14996e96e7b3bf6924c9..7c2965da4f2dc61592f747112f7743af92c3995d 100644
+index 7f4751be837af86d973830dbad38f84445305d3d..73febe8a0014bf18a5c3721e256d5bee205931c1 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
-@@ -174,6 +174,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -200,6 +200,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  
  	// 无条件新建 StreamStatus
  	info.StreamStatus = relaycommon.NewStreamStatus()
 +	enableStreamDrainOnDisconnect(c)
- 
- 	ctx, cancel := context.WithCancel(context.Background())
- 
-@@ -260,15 +261,24 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 	// Text the upstream sends outside SSE events before its first event, such
+ 	// as a JSON error body returned with status 200, explains a stream that
+ 	// never produces one. Only the scanner goroutine writes it, and it is read
+@@ -292,15 +293,24 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			for {
  				select {
  				case <-pingTicker.C:
@@ -959,7 +1093,7 @@ index df651a35b86bc1bb73ee14996e96e7b3bf6924c9..7c2965da4f2dc61592f747112f7743af
  						return
  					}
  					logger.LogDebug(c, "ping data sent")
-@@ -402,19 +412,30 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -444,19 +454,30 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
  	})
  
@@ -997,11 +1131,11 @@ index df651a35b86bc1bb73ee14996e96e7b3bf6924c9..7c2965da4f2dc61592f747112f7743af
 +	if requestContextDone(c) {
 +		markStreamDeliveryDisconnected(c)
 +	}
- 	// All stream goroutines have joined. Done from a successfully delivered
- 	// protocol completion can now correct a cancellation that won while its
- 	// callback was still running. Bare EOF and failed writes never qualify.
+ 	if info.ReceivedResponseCount == receivedBefore {
+ 		info.StreamStatus.MarkNoEvent(strings.ToValidUTF8(nonEventText.String(), ""), c.Writer.Size())
+ 	}
 diff --git a/relay/helper/stream_scanner_test.go b/relay/helper/stream_scanner_test.go
-index 8567e576be0d34bffe7715a3b4e3d52db1489cd1..7dcfeb93abd27fd7756cb0f22848df710e54f7db 100644
+index fce868a8f48a7b352e488180b83f9ff6e373bf38..9d800d9e29fb9cd0add4f1d2320ded2f2c659ca3 100644
 --- a/relay/helper/stream_scanner_test.go
 +++ b/relay/helper/stream_scanner_test.go
 @@ -2,7 +2,9 @@ package helper
@@ -1046,7 +1180,7 @@ index 8567e576be0d34bffe7715a3b4e3d52db1489cd1..7dcfeb93abd27fd7756cb0f22848df71
  		})
  		close(done)
  	}()
-@@ -360,26 +361,733 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
+@@ -360,26 +361,734 @@ func TestStreamScannerHandler_ClientCancelAbortsUpstreamAndReturns(t *testing.T)
  
  	cancel()
  
@@ -1225,6 +1359,7 @@ index 8567e576be0d34bffe7715a3b4e3d52db1489cd1..7dcfeb93abd27fd7756cb0f22848df71
 +
 +	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
 +	assert.True(t, IsStreamDeliveryDisconnected(c))
++	assert.False(t, info.StreamStatus.EndedWithoutEvent())
 +}
 +
 +type failingPingWriter struct {
@@ -1789,3 +1924,32 @@ index 8567e576be0d34bffe7715a3b4e3d52db1489cd1..7dcfeb93abd27fd7756cb0f22848df71
  }
  
  // ---------- Ping tests ----------
+@@ -701,10 +1410,12 @@ func TestStreamScannerHandler_EndedWithoutEvent(t *testing.T) {
+ 	}
+ }
+ 
+-// A client that leaves first does not make an empty stream, because the
+-// upstream may still have been working on the request.
+-func TestStreamScannerHandler_ClientGoneIsNotEndedWithoutEvent(t *testing.T) {
+-	t.Parallel()
++// Cancellation stops delivery. Only the upstream inactivity timeout ends
++// the drain and establishes that no event arrived.
++func TestStreamScannerHandler_ClientCancelBeforeFirstEventDrainsUntilTimeout(t *testing.T) {
++	oldTimeout := constant.StreamingTimeout
++	constant.StreamingTimeout = 1
++	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	pr, pw := io.Pipe()
+@@ -720,8 +1431,9 @@ func TestStreamScannerHandler_ClientGoneIsNotEndedWithoutEvent(t *testing.T) {
+ 
+ 	StreamScannerHandler(c, &http.Response{Body: pr}, info, func(data string, sr *StreamResult) {})
+ 
+-	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+-	assert.False(t, info.StreamStatus.EndedWithoutEvent())
++	assert.True(t, IsStreamDeliveryDisconnected(c))
++	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
++	assert.True(t, info.StreamStatus.EndedWithoutEvent())
+ }
+ 
+ func TestNewStreamScannerCallerLimit(t *testing.T) {

@@ -174,18 +174,10 @@ index 49f0fc982070981babb21e1be8bb97cbbe4c7d80..2d51c8673bbf81556dcbe7e6a60ad54e
  	default:
  		return nil, errors.New("invalid aws secret key")
 diff --git a/relay/channel/aws/relay_aws_test.go b/relay/channel/aws/relay_aws_test.go
-index 53e5dabc16610e9dbea2c8630479b43edb049442..cb40c587aaacac2c09d1220796f7bc0b75f9e699 100644
+index 9439369fba881fedc2f8ae4c8f79cc6db92b1562..923544e73a1891a9bbd9f1eb84a57d7b414c8a3f 100644
 --- a/relay/channel/aws/relay_aws_test.go
 +++ b/relay/channel/aws/relay_aws_test.go
-@@ -22,6 +22,7 @@ import (
- 	relaycommon "github.com/QuantumNous/new-api/relay/common"
- 	"github.com/QuantumNous/new-api/relaykit/dto"
- 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
-+	"github.com/QuantumNous/new-api/service"
- 	"github.com/QuantumNous/new-api/setting/model_setting"
- 	"github.com/aws/aws-sdk-go-v2/aws"
- 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
-@@ -29,11 +30,62 @@ import (
+@@ -30,11 +30,62 @@ import (
  	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
  	"github.com/aws/aws-sdk-go-v2/credentials"
  	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -248,7 +240,7 @@ index 53e5dabc16610e9dbea2c8630479b43edb049442..cb40c587aaacac2c09d1220796f7bc0b
  const awsTestModel = "anthropic.claude-3-5-sonnet-20240620-v1:0"
  
  type awsHTTPClientFunc func(*http.Request) (*http.Response, error)
-@@ -150,6 +202,43 @@ func newAwsStreamResponse(request *http.Request, body io.ReadCloser) *http.Respo
+@@ -151,6 +202,43 @@ func newAwsStreamResponse(request *http.Request, body io.ReadCloser) *http.Respo
  	}
  }
  

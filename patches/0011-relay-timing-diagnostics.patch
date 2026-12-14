@@ -1252,11 +1252,11 @@ index c750e7872b841c51204f14691f3ae1f7bf40b6fd..b1fa9c676fdd88cd6670cfb1135ce3aa
  	}
  }
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e360255d5 100644
+index 32d4e72829ba6f1b5364608feac3ab38b63527c7..7f4751be837af86d973830dbad38f84445305d3d 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
-@@ -36,6 +36,46 @@ const (
- 	streamMinClientRate = 8 << 10 // bytes per second
+@@ -39,6 +39,46 @@ const (
+ 	maxNonEventText = 2 << 10
  )
  
 +func streamProbeKind(line string) string {
@@ -1302,7 +1302,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  func getScannerBufferSize() int {
  	if constant.StreamScannerMaxBufferMB > 0 {
  		return constant.StreamScannerMaxBufferMB << 20
-@@ -135,7 +175,10 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
+@@ -138,7 +178,10 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
  
  func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
  
@@ -1314,7 +1314,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  		return
  	}
  
-@@ -307,7 +350,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -316,7 +359,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			wg.Done()
  		}()
  
@@ -1324,7 +1324,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  			// 检查是否需要停止
  			select {
  			case <-stopChan:
-@@ -319,6 +364,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -328,6 +373,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  
  			ticker.Reset(streamingTimeout)
  			data := scanner.Text()
@@ -1340,7 +1340,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  			logger.LogDebug(c, "stream scanner data: %s", data)
  
  			data, hasDataPrefix := strings.CutPrefix(data, "data:")
-@@ -330,8 +384,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -347,8 +401,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  				continue
  			}
  			if data != "[DONE]" {
@@ -1357,7 +1357,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  				}
  				info.ReceivedResponseCount++
  
-@@ -345,6 +406,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -362,6 +423,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			} else {
  				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
  				logger.LogDebug(c, "received [DONE], stopping scanner")
@@ -1367,7 +1367,7 @@ index 013a7d519b386ba59aea92c0b255b9d9b556823b..3a64dad46093cd13429ce125cfa11c6e
  				return
  			}
  		}
-@@ -390,4 +454,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -410,4 +474,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	} else {
  		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
@@ -1454,18 +1454,18 @@ index 1942cebb58098cba8fd93fea40285175cad98884..8567e576be0d34bffe7715a3b4e3d52d
  	t.Parallel()
  
 diff --git a/relay/request_billing.go b/relay/request_billing.go
-index ba7335bf3e56197b8ae970cd2221de998f54cbeb..28107c165c8f698bf807efc04854b5b2a1dd9eca 100644
+index 697c595a0fbfe2e44742f61dfee8d5ed02af29ec..2801ab12bf5a0aaf9eb389beabb1dd7fcdc2e5d7 100644
 --- a/relay/request_billing.go
 +++ b/relay/request_billing.go
-@@ -2,6 +2,7 @@ package relay
- 
+@@ -3,6 +3,7 @@ package relay
  import (
+ 	"errors"
  	"net/http"
 +	"time"
  
  	"github.com/QuantumNous/new-api/common"
  	"github.com/QuantumNous/new-api/constant"
-@@ -36,16 +37,26 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
+@@ -38,16 +39,26 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
  		}
  	}
  
